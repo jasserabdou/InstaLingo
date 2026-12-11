@@ -13,7 +13,7 @@ const languageMap = {
   Chinese: "zh-CN",
   Japanese: "ja-JP",
   Russian: "ru-RU",
-  Arabic: "ar",
+  Arabic: "ar-SA",
   Hindi: "hi-IN",
 };
 
@@ -23,12 +23,14 @@ export const SpeechRecognition = ({ language, onTranscript, disabled }) => {
   const [errorMessage, setErrorMessage] = useState(null);
 
   useEffect(() => {
+    let recognitionInstance = null;
+
     // Initialize speech recognition
     if ("webkitSpeechRecognition" in window || "SpeechRecognition" in window) {
       try {
         const SpeechRecognition =
           window.SpeechRecognition || window.webkitSpeechRecognition;
-        const recognitionInstance = new SpeechRecognition();
+        recognitionInstance = new SpeechRecognition();
 
         recognitionInstance.continuous = false;
         recognitionInstance.interimResults = true;
@@ -66,9 +68,9 @@ export const SpeechRecognition = ({ language, onTranscript, disabled }) => {
     }
 
     return () => {
-      if (recognition) {
+      if (recognitionInstance) {
         try {
-          recognition.abort();
+          recognitionInstance.abort();
         } catch (err) {
           console.error("Error aborting recognition:", err);
         }
@@ -82,7 +84,7 @@ export const SpeechRecognition = ({ language, onTranscript, disabled }) => {
       const langCode = languageMap[language] || "en-US";
       recognition.lang = langCode;
       console.log(
-        `Speech recognition language updated to: ${langCode} (${language})`
+        `Speech recognition language updated to: ${langCode} (${language})`,
       );
     }
   }, [language, recognition]);
@@ -100,7 +102,7 @@ export const SpeechRecognition = ({ language, onTranscript, disabled }) => {
         if (language) {
           recognition.lang = languageMap[language] || "en-US";
           console.log(
-            `Setting speech recognition language to: ${recognition.lang}`
+            `Setting speech recognition language to: ${recognition.lang}`,
           );
         }
 
@@ -148,6 +150,7 @@ export const SpeechRecognition = ({ language, onTranscript, disabled }) => {
 export const TextToSpeech = ({ text, language }) => {
   const [voices, setVoices] = useState([]);
   const [isSpeaking, setIsSpeaking] = useState(false);
+  const [speakError, setSpeakError] = useState(null);
 
   useEffect(() => {
     // Load available voices
@@ -162,7 +165,7 @@ export const TextToSpeech = ({ text, language }) => {
             name: v.name,
             lang: v.lang,
             default: v.default,
-          }))
+          })),
         );
 
         // Log Arabic voices specifically
@@ -170,13 +173,13 @@ export const TextToSpeech = ({ text, language }) => {
           (v) =>
             v.lang === "ar" ||
             v.lang.startsWith("ar-") ||
-            v.lang.includes("Arab")
+            v.lang.includes("Arab"),
         );
 
         if (arabicVoices.length > 0) {
           console.log(
             "Arabic voices available:",
-            arabicVoices.map((v) => v.name)
+            arabicVoices.map((v) => v.name),
           );
         } else {
           console.log("No Arabic voices found");
@@ -200,86 +203,36 @@ export const TextToSpeech = ({ text, language }) => {
     }
   }, []);
   const findVoiceForLanguage = (langCode) => {
-    console.log(
-      `Finding voice for language code: ${langCode}, available voices:`,
-      voices
+    const normalizedLang = langCode.toLowerCase();
+    const baseLang = normalizedLang.split("-")[0];
+
+    return (
+      voices.find((voice) => voice.lang.toLowerCase() === normalizedLang) ||
+      voices.find(
+        (voice) => voice.lang.toLowerCase().split("-")[0] === baseLang,
+      ) ||
+      (baseLang === "ar"
+        ? null
+        : voices.find((voice) => voice.lang.toLowerCase().startsWith("en")))
     );
-
-    // Special handling for Arabic
-    if (langCode === "ar" || langCode.startsWith("ar-")) {
-      // Try to find any Arabic voice
-      const arabicVoice = voices.find(
-        (v) =>
-          v.lang === "ar" ||
-          v.lang === "ar-SA" ||
-          v.lang.startsWith("ar-") ||
-          v.lang.includes("Arab")
-      );
-
-      if (arabicVoice) {
-        console.log(`Found Arabic voice: ${arabicVoice.name}`);
-        return arabicVoice;
-      }
-    }
-
-    // Try to find exact match first
-    let voice = voices.find((v) => v.lang === langCode);
-    if (voice) {
-      console.log(`Found exact match voice: ${voice.name}`);
-      return voice;
-    }
-
-    // Try to find a voice that starts with the language code
-    voice = voices.find((v) => v.lang.startsWith(langCode.split("-")[0]));
-    if (voice) {
-      console.log(`Found voice with matching prefix: ${voice.name}`);
-      return voice;
-    }
-
-    // Fallback to any voice for that language
-    voice = voices.find((v) => v.lang.includes(langCode.split("-")[0]));
-    if (voice) {
-      console.log(`Found voice containing language code: ${voice.name}`);
-      return voice;
-    }
-
-    // Last resort fallback to English
-    voice = voices.find((v) => v.lang.startsWith("en"));
-    if (voice) {
-      console.log(`Using English fallback voice: ${voice.name}`);
-      return voice;
-    }
-
-    console.log("No suitable voice found");
-    return null;
   };
   const speakText = () => {
-    if (!text || !speechSynthesis) {
-      console.error(
-        "Cannot speak: text is empty or speech synthesis not available"
-      );
+    const synth = window.speechSynthesis;
+    if (!text || !synth) {
+      setSpeakError("Speech synthesis is not available in this browser.");
       return;
     }
 
     try {
-      // Cancel any ongoing speech
-      speechSynthesis.cancel();
+      synth.cancel();
 
       const langCode = languageMap[language] || "en-US";
-      console.log(`Speaking text in language: ${language} (code: ${langCode})`);
-
-      const utterance = new SpeechSynthesisUtterance(text);
+      const utterance = new window.SpeechSynthesisUtterance(text);
+      utterance.lang = langCode;
       const voice = findVoiceForLanguage(langCode);
 
       if (voice) {
         utterance.voice = voice;
-        console.log(`Using voice: ${voice.name} (${voice.lang})`);
-      } else {
-        // If no suitable voice found, just set the language
-        utterance.lang = langCode;
-        console.log(
-          `No specific voice found, using language code: ${langCode}`
-        );
       }
 
       utterance.rate = 1;
@@ -292,43 +245,46 @@ export const TextToSpeech = ({ text, language }) => {
       };
 
       utterance.onend = () => {
-        console.log("Speech ended normally");
         setIsSpeaking(false);
       };
 
       utterance.onerror = (event) => {
         console.error("Speech synthesis error:", event);
         setIsSpeaking(false);
+        setSpeakError(
+          event.error === "voice-unavailable"
+            ? `No ${language} speech voice is available on this device.`
+            : "Unable to speak this translation.",
+        );
       };
 
       // Ensure speech synthesis is ready before speaking
-      if (speechSynthesis.speaking) {
-        console.log("Speech synthesis is already speaking, cancelling first");
-        speechSynthesis.cancel();
+      if (synth.speaking) {
+        synth.cancel();
         // Small delay to ensure cancellation completes
         setTimeout(() => {
-          speechSynthesis.speak(utterance);
+          synth.speak(utterance);
         }, 100);
       } else {
-        speechSynthesis.speak(utterance);
+        synth.speak(utterance);
       }
 
       // Chrome sometimes pauses after 15 seconds
       // This is a workaround for the Chrome bug
       const chromeWorkaround = setInterval(() => {
-        if (!speechSynthesis.speaking) {
+        if (!synth.speaking) {
           clearInterval(chromeWorkaround);
           return;
         }
-        speechSynthesis.pause();
-        speechSynthesis.resume();
+        synth.pause();
+        synth.resume();
       }, 14000);
     } catch (error) {
       console.error("Error during speech synthesis:", error);
       setIsSpeaking(false);
+      setSpeakError("Unable to speak this translation.");
     }
   };
-  const [speakError, setSpeakError] = useState(null);
 
   // Reset error state after 5 seconds
   useEffect(() => {
@@ -357,7 +313,7 @@ export const TextToSpeech = ({ text, language }) => {
       <span>
         <IconButton
           onClick={handleSpeakClick}
-          disabled={!text || (!speechSynthesis && !window.speechSynthesis)}
+          disabled={!text || !window.speechSynthesis}
           color={speakError ? "error" : isSpeaking ? "secondary" : "primary"}
           aria-label="Listen to translation"
         >

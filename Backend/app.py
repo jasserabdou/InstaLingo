@@ -1,6 +1,9 @@
-from flask import Flask, request, jsonify, render_template, session
+from flask import Flask, request, jsonify, session
 from flask_cors import CORS
-from transformers import M2M100ForConditionalGeneration, M2M100Tokenizer
+from transformers.models.m2m_100 import (
+    M2M100ForConditionalGeneration,
+    M2M100Tokenizer,
+)
 from langdetect import detect
 import logging
 from datetime import datetime
@@ -10,7 +13,9 @@ import secrets
 import traceback
 import torch
 import time
+import hashlib
 from functools import lru_cache
+from threading import RLock
 
 from flask_limiter import Limiter
 from flask_limiter.util import get_remote_address
@@ -26,8 +31,16 @@ logger = logging.getLogger(__name__)
 app = Flask(__name__)
 app.secret_key = os.environ.get("SECRET_KEY", secrets.token_hex(16))
 
-# Configure CORS with less restrictive settings for development
-CORS(app)
+# Configure CORS for the frontend origin in development and production
+cors_origins = [
+    origin.strip()
+    for origin in os.environ.get(
+        "CORS_ORIGINS",
+        "http://localhost:3000,http://127.0.0.1:3000",
+    ).split(",")
+    if origin.strip()
+]
+CORS(app, resources={r"/*": {"origins": cors_origins}})
 
 
 # Use both IP and session for rate limiting
@@ -61,43 +74,33 @@ model = None
 tokenizer = None
 model_loaded_time = None
 MODEL_MAX_AGE = 3600  # Unload model after 1 hour of inactivity to save memory
+model_lock = RLock()
 
 # Track last usage time for model unloading
 last_model_usage = time.time()
 
 
-# Lazy loading function for the model with quantization
+# Lazy loading function for the model
 def load_model():
     """
-    Loads the translation model and tokenizer into global variables with optimization.
-
-    This implementation adds model quantization to reduce memory usage and improve
-    performance. It also implements a model lifecycle management system to unload
-    the model after a period of inactivity.
+    Loads the translation model and tokenizer once, with thread-safe initialization.
     """
     global model, tokenizer, model_loaded_time, last_model_usage
-    if model is None:
-        try:
-            logger.info(f"Loading model {model_name}...")
-            start_time = time.time()
-
-            # Load model with quantization for reduced memory usage
-            model = M2M100ForConditionalGeneration.from_pretrained(model_name)
-
-            # Apply quantization if running on CPU (quantized models run faster on CPU)
-            if not torch.cuda.is_available():
-                logger.info("Applying model quantization to optimize CPU usage")
-                model = torch.quantization.quantize_dynamic(
-                    model, {torch.nn.Linear}, dtype=torch.qint8
-                )
-
-            tokenizer = M2M100Tokenizer.from_pretrained(model_name)
-            load_time = time.time() - start_time
-            model_loaded_time = time.time()
-            logger.info(f"Model loaded successfully in {load_time:.2f} seconds")
-        except Exception as e:
-            logger.error(f"Error loading model: {str(e)}")
-            raise RuntimeError(f"Failed to load translation model: {str(e)}")
+    with model_lock:
+        if model is None:
+            try:
+                logger.info(f"Loading model {model_name}...")
+                start_time = time.time()
+                model = M2M100ForConditionalGeneration.from_pretrained(model_name)
+                tokenizer = M2M100Tokenizer.from_pretrained(model_name)
+                model_loaded_time = time.time()
+                load_time = model_loaded_time - start_time
+                logger.info(f"Model loaded successfully in {load_time:.2f} seconds")
+            except Exception as e:
+                logger.error(f"Error loading model: {str(e)}")
+                model = None
+                tokenizer = None
+                raise RuntimeError("Failed to load translation model") from e
 
     # Update last usage time
     last_model_usage = time.time()
@@ -107,17 +110,24 @@ def load_model():
 def check_model_timeout():
     """Unload model if it hasn't been used for the maximum age period"""
     global model, tokenizer
-    if model is not None and time.time() - last_model_usage > MODEL_MAX_AGE:
-        logger.info(f"Unloading model due to inactivity ({MODEL_MAX_AGE} seconds)")
-        model = None
-        tokenizer = None
-        torch.cuda.empty_cache() if torch.cuda.is_available() else None
+    with model_lock:
+        if model is not None and time.time() - last_model_usage > MODEL_MAX_AGE:
+            logger.info(f"Unloading model due to inactivity ({MODEL_MAX_AGE} seconds)")
+            model = None
+            tokenizer = None
+            if torch.cuda.is_available():
+                torch.cuda.empty_cache()
 
 
 # Add LRU cache for recent translations to avoid recomputing the same translations
 @lru_cache(maxsize=100)
 def cached_translate(text, source_lang_code, target_lang_code):
     """Cache translation results for frequently requested text"""
+    with model_lock:
+        return _translate(text, source_lang_code, target_lang_code)
+
+
+def _translate(text, source_lang_code, target_lang_code):
     global model, tokenizer
 
     # Ensure model is loaded
@@ -131,31 +141,36 @@ def cached_translate(text, source_lang_code, target_lang_code):
         except Exception as e:
             logger.error(f"Error loading model: {str(e)}")
             raise RuntimeError(f"Error loading translation model: {str(e)}")
-    
+
     try:
         # Special handling for Arabic
         if source_lang_code == "ar" or target_lang_code == "ar":
-            logger.info(f"Processing Arabic translation: src={source_lang_code}, tgt={target_lang_code}")
-        
+            logger.info(
+                f"Processing Arabic translation: src={source_lang_code}, tgt={target_lang_code}"
+            )
+
         # Check if source language is valid
         if source_lang_code not in tokenizer.lang_code_to_id:
-            logger.warning(f"Unknown source language code: {source_lang_code}, defaulting to English")
+            logger.warning(
+                f"Unknown source language code: {source_lang_code}, defaulting to English"
+            )
             source_lang_code = "en"
-            
+
         # Set source language
         tokenizer.src_lang = source_lang_code
-            
+
         # Tokenize
         encoded = tokenizer(text, return_tensors="pt")
 
         # Generate translation with more efficient parameters
-        generated_tokens = model.generate(
-            **encoded,
-            forced_bos_token_id=tokenizer.get_lang_id(target_lang_code),
-            max_length=min(128, len(text) + 50),  # Adaptive max length
-            num_beams=2 if len(text) > 100 else 4,  # Adaptive beam search
-            early_stopping=True,
-        )
+        with torch.inference_mode():
+            generated_tokens = model.generate(
+                **encoded,
+                forced_bos_token_id=tokenizer.get_lang_id(target_lang_code),
+                max_length=min(512, max(32, len(text) + 50)),
+                num_beams=2 if len(text) > 100 else 4,
+                early_stopping=True,
+            )
 
         # Decode translation
         translated_text = tokenizer.batch_decode(
@@ -163,7 +178,7 @@ def cached_translate(text, source_lang_code, target_lang_code):
         )[0]
 
         return translated_text
-        
+
     except Exception as e:
         logger.error(f"Translation processing error: {str(e)}")
         raise RuntimeError(f"Translation processing error: {str(e)}")
@@ -183,17 +198,19 @@ def validate_request(text, source_lang, target_lang):
     errors = []
 
     # Validate text
-    if not text or not isinstance(text, str):
+    if not isinstance(text, str) or not text.strip():
         errors.append("Text is required")
     elif len(text) > 5000:
         errors.append("Text exceeds maximum length of 5000 characters")
 
     # Validate target language
-    if not target_lang or target_lang not in LANGUAGE_MAP:
+    if not isinstance(target_lang, str) or target_lang not in LANGUAGE_MAP:
         errors.append(f"Invalid target language: {target_lang}")
 
     # Validate source language (if not auto)
-    if source_lang != "auto" and source_lang not in LANGUAGE_MAP:
+    if not isinstance(source_lang, str) or (
+        source_lang != "auto" and source_lang not in LANGUAGE_MAP
+    ):
         errors.append(f"Invalid source language: {source_lang}")
 
     return errors
@@ -231,22 +248,18 @@ DETECTED_LANGUAGE_NAMES = {
 
 @app.route("/")
 def index():
-    """
-    Renders the index page of the application.
+    """Return a simple status response; the frontend is served separately."""
+    return jsonify({"status": "ok", "service": "InstaLingo API"})
 
-    This function serves as the route handler for the main page of the
-    translation application. It renders the "index.html" template and
-    passes a list of available languages to the template.
 
-    Returns:
-        str: The rendered HTML content for the index page.
-    """
-    return render_template("index.html", languages=LANGUAGE_MAP.keys())
+def translation_cache_key():
+    """Hash request content so user text is not retained in cache keys."""
+    return f"translate_{hashlib.sha256(request.get_data(cache=True)).hexdigest()}"
 
 
 @app.route("/translate", methods=["POST"])
 @session_limiter.limit("10/minute")
-@cache.cached(timeout=600, key_prefix=lambda: f"translate_{str(request.json).strip()}")
+@cache.cached(timeout=600, make_cache_key=translation_cache_key)
 def translate():
     """
     Handles translation requests by processing input text, detecting the source language (if set to auto),
@@ -256,17 +269,19 @@ def translate():
     start_time = datetime.now()
 
     try:
-        data = request.json
-        if not data:
-            logger.error("No JSON data received in request")
-            return jsonify({"error": "No JSON data received"}), 400
+        data = request.get_json(silent=True)
+        if not isinstance(data, dict):
+            return jsonify({"error": "A JSON object is required"}), 400
 
         text = data.get("text", "")
         source_lang = data.get("source_lang", "auto")
         target_lang = data.get("target_lang", "English")
 
         logger.info(
-            f"Translation request: {source_lang} -> {target_lang}, text length: {len(text)}"
+            "Translation request: %s -> %s, text length: %s",
+            source_lang,
+            target_lang,
+            len(text) if isinstance(text, str) else 0,
         )
 
         # Validate request
@@ -290,7 +305,11 @@ def translate():
         try:
             if source_lang == "auto":
                 detected_lang_code = detect(text)
-                source_lang_code = detected_lang_code
+                source_lang_code = (
+                    "zh"
+                    if detected_lang_code in ("zh-cn", "zh-tw")
+                    else detected_lang_code
+                )
                 logger.info(f"Detected language: {detected_lang_code}")
                 detected_language_name = DETECTED_LANGUAGE_NAMES.get(
                     detected_lang_code, detected_lang_code
@@ -349,31 +368,15 @@ def keyboard_shortcuts():
 
 @app.errorhandler(404)
 def page_not_found(e):
-    """
-    Handles 404 errors by rendering a custom 404 error page.
-
-    Args:
-        e (Exception): The exception object representing the 404 error.
-
-    Returns:
-        tuple: A tuple containing the rendered 404 error page template and the HTTP status code 404.
-    """
-    return render_template("404.html"), 404
+    """Return a JSON 404 response for unknown API routes."""
+    return jsonify({"error": "Not found"}), 404
 
 
 @app.errorhandler(500)
 def server_error(e):
-    """
-    Handles server errors by logging the error and rendering a custom 500 error page.
-
-    Args:
-        e (Exception): The exception object representing the server error.
-
-    Returns:
-        tuple: A tuple containing the rendered 500 error HTML template and the HTTP status code 500.
-    """
-    logger.error(f"Server error: {str(e)}")
-    return render_template("500.html"), 500
+    """Return a JSON 500 response without depending on optional templates."""
+    logger.error("Server error: %s", e)
+    return jsonify({"error": "Internal server error"}), 500
 
 
 # Add new endpoint to get model status
@@ -416,4 +419,8 @@ def get_languages():
 
 
 if __name__ == "__main__":
-    app.run(debug=True)
+    app.run(
+        host=os.environ.get("HOST", "127.0.0.1"),
+        port=int(os.environ.get("PORT", "5000")),
+        debug=os.environ.get("FLASK_DEBUG", "0") == "1",
+    )

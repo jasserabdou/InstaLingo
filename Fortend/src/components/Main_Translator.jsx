@@ -42,6 +42,7 @@ const Translator = () => {
   const [loading, setLoading] = useState(false);
   const [detectedLang, setDetectedLang] = useState("");
   const [copySuccess, setCopySuccess] = useState(false);
+  const [savingHistory, setSavingHistory] = useState(false);
   const [error, setError] = useState("");
   const [modelStatus, setModelStatus] = useState({ status: "loading" });
   const [showModelInfo, setShowModelInfo] = useState(false);
@@ -171,8 +172,8 @@ const Translator = () => {
   };
 
   // Save translation to history
-  const saveTranslation = () => {
-    if (sourceText && translatedText) {
+  const saveTranslation = async () => {
+    if (sourceText.trim() && translatedText.trim()) {
       // Create a translation object with all necessary fields
       const translation = {
         sourceText,
@@ -184,31 +185,28 @@ const Translator = () => {
         id: `tr_${Date.now()}`, // Add a unique ID
       };
 
+      setSavingHistory(true);
       try {
-        // Save using the hook
-        addTranslation(translation);
+        await addTranslation(translation);
 
-        // Show success message
         setError("Translation saved to history");
-        setTimeout(() => setError(""), 2000);
 
-        // If we have a history link available, highlight it or animate it
         const historyLink = document.querySelector('a[href="/history"]');
         if (historyLink) {
           historyLink.classList.add("history-updated");
           setTimeout(
             () => historyLink.classList.remove("history-updated"),
-            3000
+            3000,
           );
         }
       } catch (saveError) {
         console.error("Failed to save translation:", saveError);
         setError("Error saving to history. Please try again.");
-        setTimeout(() => setError(""), 3000);
+      } finally {
+        setSavingHistory(false);
       }
     } else {
       setError("Cannot save empty translation");
-      setTimeout(() => setError(""), 2000);
     }
   };
 
@@ -305,7 +303,7 @@ const Translator = () => {
               {modelStatus.load_time && (
                 <Chip
                   label={`Loaded: ${new Date(
-                    modelStatus.load_time
+                    modelStatus.load_time,
                   ).toLocaleTimeString()}`}
                   size="small"
                 />
@@ -528,8 +526,9 @@ const Translator = () => {
                       size="small"
                       startIcon={<HistoryIcon />}
                       onClick={saveTranslation}
+                      disabled={savingHistory}
                     >
-                      Save
+                      {savingHistory ? "Saving..." : "Save"}
                     </Button>
 
                     <Button

@@ -1,22 +1,20 @@
 @echo off
+setlocal
 echo Starting InstaLingo Application...
 echo.
 
 echo Starting Flask backend server...
-start cmd /k "cd Backend && python app.py"
+start "InstaLingo Backend" /D "%~dp0Backend" cmd /k "python app.py"
 
 echo.
 echo Starting React frontend...
-start cmd /k "cd Fortend && npm install && npm start"
+start "InstaLingo Frontend" /D "%~dp0Fortend" cmd /k "if exist node_modules (npm start) else (npm install && npm start)"
 
 echo.
-echo InstaLingo is running!
+echo Starting InstaLingo...
 echo Backend: http://localhost:5000
 echo Frontend: http://localhost:3000
 echo.
-echo Press any key to shut down all components...
-
-pause > nul
-taskkill /f /im cmd.exe /fi "windowtitle eq *python*"
-taskkill /f /im cmd.exe /fi "windowtitle eq *npm*"
-echo InstaLingo has been shut down.
+echo The React development server should open the frontend in your browser.
+echo If it does not, visit http://localhost:3000 after the frontend terminal reports it is ready.
+endlocal

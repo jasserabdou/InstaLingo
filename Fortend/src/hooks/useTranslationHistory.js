@@ -25,7 +25,7 @@ export function useTranslationHistory(userId) {
         const result = await translationHistoryService.getTranslationHistory(
           userId,
           pageInfo.limit,
-          reset ? 0 : pageInfo.offset
+          reset ? 0 : pageInfo.offset,
         );
 
         setHistory((prevHistory) => {
@@ -50,7 +50,7 @@ export function useTranslationHistory(userId) {
         setIsLoading(false);
       }
     },
-    [userId, pageInfo.limit, pageInfo.offset]
+    [userId, pageInfo.limit, pageInfo.offset],
   );
 
   // Load more history items
@@ -60,7 +60,7 @@ export function useTranslationHistory(userId) {
     }
   }, [isLoading, hasMore, loadHistory]); // Add translation to history
   const addTranslation = useCallback(
-    (translation) => {
+    async (translation) => {
       // Ensure we have all required fields
       const newTranslation = {
         ...translation,
@@ -75,33 +75,29 @@ export function useTranslationHistory(userId) {
       });
 
       // Use the service to save
-      translationHistoryService
-        .saveTranslation(newTranslation)
-        .then((result) => {
-          // Update with the saved translation (removes pending flag)
-          setHistory((prev) =>
-            prev.map((item) =>
-              item.id === newTranslation.id
-                ? { ...result.translation, pending: false }
-                : item
-            )
-          );
-        })
-        .catch((error) => {
-          console.error("Failed to save translation:", error);
-          // Mark as failed but keep in the list
-          setHistory((prev) =>
-            prev.map((item) =>
-              item.id === newTranslation.id
-                ? { ...item, pending: false, error: true }
-                : item
-            )
-          );
-        });
-
-      return newTranslation;
+      try {
+        const result =
+          await translationHistoryService.saveTranslation(newTranslation);
+        setHistory((prev) =>
+          prev.map((item) =>
+            item.id === newTranslation.id
+              ? { ...result.translation, pending: false }
+              : item,
+          ),
+        );
+        return result.translation;
+      } catch (error) {
+        setHistory((prev) =>
+          prev.map((item) =>
+            item.id === newTranslation.id
+              ? { ...item, pending: false, error: true }
+              : item,
+          ),
+        );
+        throw error;
+      }
     },
-    [userId]
+    [userId],
   );
 
   // Delete translation from history
@@ -115,7 +111,7 @@ export function useTranslationHistory(userId) {
         const storedData = localStorage.getItem(STORAGE_KEY);
         if (storedData) {
           const allTranslations = JSON.parse(storedData).filter(
-            (item) => item.id !== id
+            (item) => item.id !== id,
           );
           localStorage.setItem(STORAGE_KEY, JSON.stringify(allTranslations));
 
@@ -128,7 +124,7 @@ export function useTranslationHistory(userId) {
         loadHistory(true);
       }
     },
-    [loadHistory]
+    [loadHistory],
   );
 
   // Clear all translation history
@@ -141,11 +137,11 @@ export function useTranslationHistory(userId) {
       const storedData = localStorage.getItem(STORAGE_KEY);
       if (storedData) {
         const otherUsersTranslations = JSON.parse(storedData).filter(
-          (item) => item.userId !== userId
+          (item) => item.userId !== userId,
         );
         localStorage.setItem(
           STORAGE_KEY,
-          JSON.stringify(otherUsersTranslations)
+          JSON.stringify(otherUsersTranslations),
         );
 
         // Also notify websocket service
